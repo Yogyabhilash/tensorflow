@@ -14,6 +14,7 @@
 # ==============================================================================
 """Discrete Cosine Transform ops."""
 import math as _math
+import numbers as _numbers
 
 from tensorflow.python.framework import dtypes as _dtypes
 from tensorflow.python.framework import ops as _ops
@@ -26,17 +27,95 @@ from tensorflow.python.util import dispatch
 from tensorflow.python.util.tf_export import tf_export
 
 
+def _validate_and_normalize_axis(axis, rank):
+  """Validates `axis` and normalizes it when `rank` is statically known.
+
+  Args:
+    axis: Candidate axis argument supplied to `dct` or `idct`.
+    rank: Integer rank of the input tensor, or `None` if unknown statically.
+
+  Returns:
+    The normalized non-negative axis when `rank` is known, otherwise the
+    validated integer `axis` unchanged.
+
+  Raises:
+    ValueError: If `axis` is not an integer (or is a `bool`), or if `rank` is
+      known and `axis` is outside `[-rank, rank)`.
+  """
+  if isinstance(axis, bool) or not isinstance(axis, _numbers.Integral):
+    raise ValueError(f"axis must be an integer. Got: {axis!r}")
+  axis = int(axis)
+  if rank is not None:
+    normalized = axis + rank if axis < 0 else axis
+    if normalized < 0 or normalized >= rank:
+      raise ValueError(
+          f"axis {axis} is out of bounds for input with rank {rank}."
+      )
+    return normalized
+  return axis
+
+
+def _move_axis_to_last(tensor, axis):
+  """Transposes `tensor` so `axis` becomes the last dimension.
+
+  For statically known ranks, emits Python list permutations so XLA
+  `jit_compile=True` sees static `perm` attributes. For unknown ranks,
+  computes permutations dynamically with `tf.rank`/`tf.range`/`tf.concat`.
+
+  Returns:
+    A `(transposed_tensor, inverse_perm)` pair where `inverse_perm` is `None`
+    when `axis` is already the last dimension.
+  """
+  rank = tensor.shape.ndims
+  if rank is not None:
+    normalized_axis = _validate_and_normalize_axis(axis, rank)
+    if normalized_axis == rank - 1:
+      return tensor, None
+    forward_perm = [i for i in range(rank) if i != normalized_axis] + [
+        normalized_axis
+    ]
+    inverse_perm = (
+        list(range(normalized_axis))
+        + [rank - 1]
+        + list(range(normalized_axis, rank - 1))
+    )
+    return _array_ops.transpose(tensor, perm=forward_perm), inverse_perm
+  if axis == -1:
+    return tensor, None
+  rank_tensor = _array_ops.rank(tensor)
+  normalized_axis = (
+      axis + rank_tensor if axis < 0 else _ops.convert_to_tensor(axis)
+  )
+  forward_perm = _array_ops.concat(
+      [
+          _math_ops.range(0, normalized_axis),
+          _math_ops.range(normalized_axis + 1, rank_tensor),
+          _array_ops.expand_dims(normalized_axis, 0),
+      ],
+      axis=0,
+  )
+  inverse_perm = _array_ops.concat(
+      [
+          _math_ops.range(0, normalized_axis),
+          _array_ops.expand_dims(rank_tensor - 1, 0),
+          _math_ops.range(normalized_axis, rank_tensor - 1),
+      ],
+      axis=0,
+  )
+  return _array_ops.transpose(tensor, perm=forward_perm), inverse_perm
+
+
 def _validate_dct_arguments(input_tensor, dct_type, n, axis, norm):
   """Checks that DCT/IDCT arguments are compatible and well formed."""
-  # The transform runs over the last dimension, so a scalar has nothing to
-  # transform. Without this check the shape lookups, here and in the transform
-  # itself, fail with an IndexError from tensor_shape instead of reporting
-  # anything the caller can act on.
+  # The transform requires at least one axis to operate on, so a scalar has
+  # nothing to transform. Without this check the shape lookups, here and in
+  # the transform itself, fail with an IndexError from tensor_shape instead
+  # of reporting anything the caller can act on.
   input_tensor = _ops.convert_to_tensor(input_tensor)
-  if input_tensor.shape.ndims == 0:
+  rank = input_tensor.shape.ndims
+  if rank == 0:
     raise ValueError("Input must have rank at least 1. Got a scalar.")
-  if axis != -1:
-    raise NotImplementedError("axis must be -1. Got: %s" % axis)
+  normalized_axis = _validate_and_normalize_axis(axis, rank)
   if n is not None and n < 1:
     raise ValueError("n should be a positive integer or None")
   if dct_type not in (1, 2, 3, 4):
@@ -44,7 +123,11 @@ def _validate_dct_arguments(input_tensor, dct_type, n, axis, norm):
   if dct_type == 1:
     if norm == "ortho":
       raise ValueError("Normalization is not supported for the Type-I DCT.")
-    if input_tensor.shape[-1] is not None and input_tensor.shape[-1] < 2:
+    if (
+        rank is not None
+        and input_tensor.shape[normalized_axis] is not None
+        and input_tensor.shape[normalized_axis] < 2
+    ):
       raise ValueError(
           "Type-I DCT requires the dimension to be greater than one.")
     if n is not None and n < 2:
@@ -57,7 +140,6 @@ def _validate_dct_arguments(input_tensor, dct_type, n, axis, norm):
         "Unknown normalization. Expected None or 'ortho', got: %s" % norm)
 
 
-# TODO(rjryan): Implement `axis` parameter.
 @tf_export("signal.dct", v1=["signal.dct", "spectral.dct"])
 @dispatch.add_dispatch_support
 def dct(input, type=2, n=None, axis=-1, norm=None, name=None):  # pylint: disable=redefined-builtin
@@ -80,25 +162,25 @@ def dct(input, type=2, n=None, axis=-1, norm=None, name=None):  # pylint: disabl
   @end_compatibility
 
   Args:
-    input: A `[..., samples]` `float32`/`float64` `Tensor` containing the
+    input: A `float32`/`float64` `Tensor` of rank at least 1 containing the
       signals to take the DCT of.
     type: The DCT type to perform. Must be 1, 2, 3 or 4.
     n: The length of the transform. If `n` is less than the sequence length,
       only the first `n` elements of the sequence are considered for the DCT. If
       `n` is greater than the sequence length, zeros are padded and then the DCT
       is computed as usual.
-    axis: For future expansion. The axis to compute the DCT along. Must be `-1`.
+    axis: The axis to compute the DCT along. Defaults to `-1`.
     norm: The normalization to apply. `None` for no normalization or `'ortho'`
       for orthonormal normalization.
     name: An optional name for the operation.
 
   Returns:
-    A `[..., samples]` `float32`/`float64` `Tensor` containing the DCT of
-    `input`.
+    A `float32`/`float64` `Tensor` with the same rank as `input`, containing
+    the DCT of `input` along `axis`.
 
   Raises:
-    ValueError: If `type` is not `1`, `2`, `3` or `4`, `axis` is
-      not `-1`, `n` is neither `None` nor greater than 0,
+    ValueError: If `type` is not `1`, `2`, `3` or `4`, `axis` is not an integer
+      or is out of bounds for `input`, `n` is neither `None` nor greater than 0,
       or `norm` is not `None` or `'ortho'`.
     ValueError: If `type` is `1` and `norm` is `'ortho'`.
 
@@ -115,53 +197,77 @@ def _dct_internal(input, type=2, n=None, axis=-1, norm=None, name=None):  # pyli
   dynamic value for `n` in the form of a rank 0 tensor.
 
   Args:
-    input: A `[..., samples]` `float32`/`float64` `Tensor` containing the
+    input: A `float32`/`float64` `Tensor` of rank at least 1 containing the
       signals to take the DCT of.
     type: The DCT type to perform. Must be 1, 2, 3 or 4.
     n: The length of the transform. If `n` is less than the sequence length,
       only the first `n` elements of the sequence are considered for the DCT. If
       `n` is greater than the sequence length, zeros are padded and then the DCT
       is computed as usual. Can be an int or rank 0 tensor.
-    axis: For future expansion. The axis to compute the DCT along. Must be `-1`.
+    axis: The axis to compute the DCT along. Defaults to `-1`.
     norm: The normalization to apply. `None` for no normalization or `'ortho'`
       for orthonormal normalization.
     name: An optional name for the operation.
 
   Returns:
-    A `[..., samples]` `float32`/`float64` `Tensor` containing the DCT of
-    `input`.
+    A `float32`/`float64` `Tensor` with the same rank as `input`, containing
+    the DCT of `input` along `axis`.
   """
   with _ops.name_scope(name, "dct", [input]):
     input = _ops.convert_to_tensor(input)
+    input, inverse_perm = _move_axis_to_last(input, axis)
     zero = _ops.convert_to_tensor(0.0, dtype=input.dtype)
 
-    seq_len = (
-        tensor_shape.dimension_value(input.shape[-1]) or
-        _array_ops.shape(input)[-1])
+    if input.shape.ndims is not None:
+      seq_len = (
+          tensor_shape.dimension_value(input.shape[-1])
+          or _array_ops.shape(input)[-1]
+      )
+    else:
+      seq_len = _array_ops.shape(input)[-1]
     if n is not None:
 
       def truncate_input():
         return input[..., 0:n]
 
       def pad_input():
-        rank = len(input.shape)
-        padding = [[0, 0] for _ in range(rank)]
-        padding[rank - 1][1] = n - seq_len
-        padding = _ops.convert_to_tensor(padding, dtype=_dtypes.int32)
+        if input.shape.ndims is not None:
+          rank = input.shape.ndims
+          padding = [[0, 0] for _ in range(rank)]
+          padding[rank - 1][1] = n - seq_len
+          padding = _ops.convert_to_tensor(padding, dtype=_dtypes.int32)
+        else:
+          rank = _array_ops.rank(input)
+          pad_right = _math_ops.cast(n - seq_len, _dtypes.int32)
+          leading = _array_ops.zeros([rank - 1, 2], dtype=_dtypes.int32)
+          last = _array_ops.reshape(
+              _array_ops.concat(
+                  [
+                      _array_ops.zeros([1], dtype=_dtypes.int32),
+                      _array_ops.expand_dims(pad_right, 0),
+                  ],
+                  axis=0,
+              ),
+              [1, 2],
+          )
+          padding = _array_ops.concat([leading, last], axis=0)
         return _array_ops.pad(input, paddings=padding)
 
       input = smart_cond.smart_cond(n <= seq_len, truncate_input, pad_input)
 
-    axis_dim = (tensor_shape.dimension_value(input.shape[-1])
-                or _array_ops.shape(input)[-1])
+    if input.shape.ndims is not None:
+      axis_dim = (
+          tensor_shape.dimension_value(input.shape[-1])
+          or _array_ops.shape(input)[-1]
+      )
+    else:
+      axis_dim = _array_ops.shape(input)[-1]
     axis_dim_float = _math_ops.cast(axis_dim, input.dtype)
 
     if type == 1:
       dct1_input = _array_ops.concat([input, input[..., -2:0:-1]], axis=-1)
-      dct1 = _math_ops.real(fft_ops.rfft(dct1_input))
-      return dct1
-
-    if type == 2:
+      result = _math_ops.real(fft_ops.rfft(dct1_input))
+    elif type == 2:
       scale = 2.0 * _math_ops.exp(
           _math_ops.complex(
               zero, -_math_ops.range(axis_dim_float) * _math.pi * 0.5 /
@@ -169,7 +275,7 @@ def _dct_internal(input, type=2, n=None, axis=-1, norm=None, name=None):  # pyli
 
       # TODO(rjryan): Benchmark performance and memory usage of the various
       # approaches to computing a DCT via the RFFT.
-      dct2 = _math_ops.real(
+      result = _math_ops.real(
           fft_ops.rfft(
               input, fft_length=[2 * axis_dim])[..., :axis_dim] * scale)
 
@@ -180,10 +286,7 @@ def _dct_internal(input, type=2, n=None, axis=-1, norm=None, name=None):  # pyli
         weights = _array_ops.pad(
             _array_ops.expand_dims(n1, 0), [[0, axis_dim - 1]],
             constant_values=n2)
-        dct2 *= weights
-
-      return dct2
-
+        result *= weights
     elif type == 3:
       if norm == "ortho":
         n1 = _math_ops.sqrt(axis_dim_float)
@@ -200,26 +303,25 @@ def _dct_internal(input, type=2, n=None, axis=-1, norm=None, name=None):  # pyli
               zero,
               _math_ops.range(axis_dim_float) * _math.pi * 0.5 /
               axis_dim_float))
-      dct3 = _math_ops.real(
+      result = _math_ops.real(
           fft_ops.irfft(
               scale * _math_ops.complex(input, zero),
               fft_length=[2 * axis_dim]))[..., :axis_dim]
-
-      return dct3
-
     elif type == 4:
+      # `input` has already been transposed so the transform axis is last.
       # DCT-2 of 2N length zero-padded signal, unnormalized.
-      dct2 = _dct_internal(input, type=2, n=2*axis_dim, axis=axis, norm=None)
+      dct2 = _dct_internal(input, type=2, n=2*axis_dim, axis=-1, norm=None)
       # Get odd indices of DCT-2 of zero padded 2N signal to obtain
       # DCT-4 of the original N length signal.
-      dct4 = dct2[..., 1::2]
+      result = dct2[..., 1::2]
       if norm == "ortho":
-        dct4 *= _math.sqrt(0.5) * _math_ops.rsqrt(axis_dim_float)
+        result *= _math.sqrt(0.5) * _math_ops.rsqrt(axis_dim_float)
 
-      return dct4
+    if inverse_perm is not None:
+      result = _array_ops.transpose(result, perm=inverse_perm)
+    return result
 
 
-# TODO(rjryan): Implement `axis` parameter.
 @tf_export("signal.idct", v1=["signal.idct", "spectral.idct"])
 @dispatch.add_dispatch_support
 def idct(input, type=2, n=None, axis=-1, norm=None, name=None):  # pylint: disable=redefined-builtin
@@ -241,7 +343,7 @@ def idct(input, type=2, n=None, axis=-1, norm=None, name=None):  # pylint: disab
   @end_compatibility
 
   Args:
-    input: A `[..., samples]` `float32`/`float64` `Tensor` containing the
+    input: A `float32`/`float64` `Tensor` of rank at least 1 containing the
       signals to take the IDCT of.
     type: The IDCT type to perform. Must be 1, 2, 3 or 4.
     n: The length of the transform. If `n` is less than the sequence length,
@@ -249,18 +351,18 @@ def idct(input, type=2, n=None, axis=-1, norm=None, name=None):  # pylint: disab
       If `n` is greater than the sequence length, zeros are padded and then the
       IDCT is computed as usual. If `None` (the default), the sequence length is
       used unchanged.
-    axis: For future expansion. The axis to compute the DCT along. Must be `-1`.
+    axis: The axis to compute the IDCT along. Defaults to `-1`.
     norm: The normalization to apply. `None` for no normalization or `'ortho'`
       for orthonormal normalization.
     name: An optional name for the operation.
 
   Returns:
-    A `[..., samples]` `float32`/`float64` `Tensor` containing the IDCT of
-    `input`.
+    A `float32`/`float64` `Tensor` with the same rank as `input`, containing
+    the IDCT of `input` along `axis`.
 
   Raises:
-    ValueError: If `type` is not `1`, `2`, `3` or `4`, `axis` is
-      not `-1`, `n` is neither `None` nor greater than 0,
+    ValueError: If `type` is not `1`, `2`, `3` or `4`, `axis` is not an integer
+      or is out of bounds for `input`, `n` is neither `None` nor greater than 0,
       or `norm` is not `None` or `'ortho'`.
     ValueError: If `type` is `1` and `norm` is `'ortho'`, or `type` is `1`
       and `n` is less than 2.

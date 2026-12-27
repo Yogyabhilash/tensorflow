@@ -39,6 +39,7 @@ cuda_py_strict_test(
     srcs = ["dct_ops_test.py"],
     shard_count = 16,
     deps = [
+        "//tensorflow/python/eager:backprop",
         "//tensorflow/python/eager:def_function",
         "//tensorflow/python/framework:tensor_spec",
         "//tensorflow/python/framework:test_lib",

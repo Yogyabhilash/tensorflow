@@ -20,6 +20,7 @@ import itertools
 from absl.testing import parameterized
 import numpy as np
 
+from tensorflow.python.eager import backprop
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import tensor_spec
@@ -250,8 +251,129 @@ class DCTOpsTest(parameterized.TestCase, test.TestCase):
     # Unknown normalization.
     with self.assertRaises(ValueError):
       dct_ops.dct(signals, norm="bad")
-    with self.assertRaises(NotImplementedError):
-      dct_ops.dct(signals, axis=0)
+    # Invalid axis values.
+    for bad_axis in (1, -2, True, False, 0.5, None, [0]):
+      with self.assertRaises(ValueError):
+        dct_ops.dct(signals, axis=bad_axis)
+      with self.assertRaises(ValueError):
+        dct_ops.idct(signals, axis=bad_axis)
+    # Type-I checks length along the selected axis, not only axis=-1.
+    with self.assertRaises(ValueError):
+      dct_ops.dct(np.random.rand(1, 4), type=1, axis=0)
+    with self.assertRaises(ValueError):
+      dct_ops.idct(np.random.rand(1, 4), type=1, axis=0)
+
+  @parameterized.parameters(
+      itertools.product(
+          [1, 2, 3, 4],
+          [None, "ortho"],
+          [0, 1, -1, -2, -3],
+          [np.float32, np.float64],
+      )
+  )
+  def test_axis_matches_last_axis_and_scipy(self, dct_type, norm, axis, dtype):
+    """DCT/IDCT along an arbitrary axis matches last-axis and SciPy."""
+    if dct_type == 1 and norm == "ortho":
+      return
+    tol = 5e-4 if dtype == np.float32 else 1e-7
+    signals = np.random.rand(3, 4, 5).astype(dtype)
+    norm_axis = axis % signals.ndim
+    for n in (None, 2, 7):
+      tf_dct = dct_ops.dct(signals, type=dct_type, n=n, axis=axis, norm=norm)
+      expected_dct = np.moveaxis(
+          NP_DCT[dct_type](np.moveaxis(signals, norm_axis, -1), n=n, norm=norm),
+          -1,
+          norm_axis,
+      )
+      self.assertEqual(tf_dct.dtype.as_numpy_dtype, dtype)
+      self.assertAllClose(expected_dct, tf_dct, atol=tol, rtol=tol)
+
+      tf_idct = dct_ops.idct(signals, type=dct_type, n=n, axis=axis, norm=norm)
+      expected_idct = np.moveaxis(
+          NP_IDCT[dct_type](
+              np.moveaxis(signals, norm_axis, -1), n=n, norm=norm
+          ),
+          -1,
+          norm_axis,
+      )
+      self.assertEqual(tf_idct.dtype.as_numpy_dtype, dtype)
+      self.assertAllClose(expected_idct, tf_idct, atol=tol, rtol=tol)
+
+      if fftpack and dct_type != 4:
+        scipy_dct = fftpack.dct(
+            signals, type=dct_type, n=n, axis=axis, norm=norm
+        )
+        scipy_idct = fftpack.idct(
+            signals, type=dct_type, n=n, axis=axis, norm=norm
+        )
+        self.assertAllClose(scipy_dct, tf_dct, atol=tol, rtol=tol)
+        self.assertAllClose(scipy_idct, tf_idct, atol=tol, rtol=tol)
+
+    # Verify inverse(forward(s)) == s along the selected axis.
+    fwd = dct_ops.dct(signals, type=dct_type, axis=axis, norm=norm)
+    inv = dct_ops.idct(fwd, type=dct_type, axis=axis, norm=norm)
+    if norm is None:
+      axis_len = signals.shape[norm_axis]
+      scale = 0.5 / (axis_len - 1) if dct_type == 1 else 0.5 / axis_len
+      inv *= scale
+    self.assertAllClose(signals, inv, atol=tol, rtol=tol)
+
+  @parameterized.parameters(0, 1, -2, -1)
+  def test_axis_dynamic_dimensions_and_unknown_rank(self, axis):
+    """Non-last axis works with dynamic dimensions and unknown rank."""
+    signals = np.random.rand(3, 4, 5).astype(np.float32)
+    norm_axis = axis % signals.ndim
+    expected = np.moveaxis(
+        NP_DCT[2](np.moveaxis(signals, norm_axis, -1), n=6, norm="ortho"),
+        -1,
+        norm_axis,
+    )
+
+    @def_function.function
+    def fn(x):
+      return dct_ops.dct(x, type=2, n=6, axis=axis, norm="ortho")
+
+    dyn_fn = fn.get_concrete_function(
+        tensor_spec.TensorSpec([None, None, None], np.float32)
+    )
+    self.assertAllClose(expected, dyn_fn(signals), atol=5e-4, rtol=5e-4)
+
+    unk_fn = fn.get_concrete_function(
+        tensor_spec.TensorSpec(None, np.float32)
+    )
+    self.assertAllClose(expected, unk_fn(signals), atol=5e-4, rtol=5e-4)
+
+  def test_axis_xla_and_gradient(self):
+    """Non-last axis supports XLA compilation and gradients."""
+    signals_np = np.random.rand(3, 4, 5).astype(np.float32)
+    signals = constant_op.constant(signals_np)
+    expected = np.moveaxis(
+        NP_DCT[2](np.moveaxis(signals_np, 1, -1), norm="ortho"), -1, 1
+    )
+
+    @def_function.function(jit_compile=True)
+    def fn(x):
+      return dct_ops.dct(x, type=2, axis=1, norm="ortho")
+
+    self.assertAllClose(expected, fn(signals), atol=5e-4, rtol=5e-4)
+
+    with backprop.GradientTape() as tape:
+      tape.watch(signals)
+      y = dct_ops.dct(signals, type=2, axis=1, norm="ortho")
+    grad = tape.gradient(y, signals)
+    self.assertIsNotNone(grad)
+    self.assertAllEqual(grad.shape, signals.shape)
+    transposed = constant_op.constant(np.moveaxis(signals_np, 1, -1))
+    with backprop.GradientTape() as ref_tape:
+      ref_tape.watch(transposed)
+      ref_y = dct_ops.dct(transposed, type=2, axis=-1, norm="ortho")
+    ref_grad = ref_tape.gradient(ref_y, transposed)
+    self.assertAllClose(
+        np.moveaxis(self.evaluate(ref_grad), -1, 1),
+        grad,
+        atol=5e-4,
+        rtol=5e-4,
+    )
 
   def test_idct_n_argument_supported(self):
     # Regression for https://github.com/tensorflow/tensorflow/issues/102418:
